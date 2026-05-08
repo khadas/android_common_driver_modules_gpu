@@ -191,9 +191,13 @@ ddk_module(
                "//driver_modules/gpu/valhall/r56p0/kernel/config:mali_coresight": ["debug/backend/mali_kbase_debug_coresight_csf.c"],
                "//conditions:default": [],
            }),
+    local_defines = ["CONFIG_MALI_LOW_MEM=0",
+                     "AMLOGIC_GPU_USE_GPPLL=0"
+    ],
     out = "mali_kbase.ko",
     hdrs = [
         ":kbase_kernel_headers",
+        "//common:drivers/devfreq/governor.h",
     ],
     conditional_srcs = {
         "CONFIG_DEBUG_FS": {
@@ -249,6 +253,9 @@ ddk_module(
             ]),
         },
     },
-    copts = CFLAGS_MODULE + COPTS_KBASE,
+    copts = ["-Icommon/drivers/devfreq",] + CFLAGS_MODULE + COPTS_KBASE,
+    linux_includes = [
+        "../../../../../../../../../common/drivers/devfreq",
+    ],
     kernel_build = kernel_select(),
 )

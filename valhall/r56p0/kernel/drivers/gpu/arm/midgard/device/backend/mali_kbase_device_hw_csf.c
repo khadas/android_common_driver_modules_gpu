@@ -72,6 +72,7 @@ static void kbase_gpu_fault_dispatch_interrupt(struct kbase_device *kbdev, u32 s
 		dev_warn(kbdev->dev, "GPU fault of exception type-%lu occurred\n",
 			 (status & GPU_FAULTSTATUS_EXCEPTION_TYPE_MASK) >>
 				 GPU_FAULTSTATUS_EXCEPTION_TYPE_SHIFT);
+		meson_gpu_fault++;
 		kbase_mmu_gpu_fault_interrupt(kbdev, status, as_nr, U64_MAX, as_valid);
 	}
 
