@@ -318,9 +318,12 @@ static u64 kbasep_csf_read_cmdbuff_value(struct kbase_queue *queue, u32 cmdbuff_
  * @kbpr:    Pointer to printer instance.
  * @queue:   Address of a GPU command queue to examine.
  * @cmd_ptr: CMD_PTR address.
+ * @dump_cmd_words: When true, also disassemble the nearby command words. When false, only the
+ *                  CMD_PTR region header line is printed (lightweight header-only dump).
  */
 static void kbasep_csf_csg_active_dump_cs_status_cmd_ptr(struct kbasep_printer *kbpr,
-							 struct kbase_queue *queue, u64 cmd_ptr)
+							 struct kbase_queue *queue, u64 cmd_ptr,
+							 bool dump_cmd_words)
 {
 	u64 cmd_ptr_offset;
 	u64 cursor, end_cursor, instr;
@@ -332,6 +335,10 @@ static void kbasep_csf_csg_active_dump_cs_status_cmd_ptr(struct kbasep_printer *
 	if (reg && !(reg->flags & KBASE_REG_FREE) && (reg->flags & KBASE_REG_CPU_RD) &&
 	    (reg->gpu_alloc->type == KBASE_MEM_TYPE_NATIVE)) {
 		kbasep_print(kbpr, "CMD_PTR region nr_pages: %zu\n", reg->nr_pages);
+		if (!dump_cmd_words) {
+			kbase_gpu_vm_unlock(queue->kctx);
+			return;
+		}
 		nr_nearby_instr_size = MAX_NR_NEARBY_INSTR * sizeof(u64);
 		cmd_ptr_offset = cmd_ptr - queue->base_addr;
 		cursor = (cmd_ptr_offset > nr_nearby_instr_size) ?
@@ -364,8 +371,10 @@ static void kbasep_csf_csg_active_dump_cs_status_cmd_ptr(struct kbasep_printer *
  *
  * @kbpr:  Pointer to printer instance.
  * @queue: Address of a GPU command queue to examine
+ * @dump_cmd_words: When true, disassemble nearby command words; when false, header-only.
  */
-static void kbasep_csf_csg_active_dump_queue(struct kbasep_printer *kbpr, struct kbase_queue *queue)
+static void kbasep_csf_csg_active_dump_queue(struct kbasep_printer *kbpr, struct kbase_queue *queue,
+					     bool dump_cmd_words)
 {
 	u64 *addr;
 	u32 *addr32;
@@ -429,7 +438,8 @@ static void kbasep_csf_csg_active_dump_queue(struct kbasep_printer *kbpr, struct
 				queue->kctx, kbpr, glb_version, wait_status, wait_sync_value,
 				wait_sync_live_value, wait_sync_pointer, sb_status, blocked_reason);
 		}
-		kbasep_csf_csg_active_dump_cs_status_cmd_ptr(kbpr, queue, queue->saved_cmd_ptr);
+		kbasep_csf_csg_active_dump_cs_status_cmd_ptr(kbpr, queue, queue->saved_cmd_ptr,
+							     dump_cmd_words);
 	} else {
 		struct kbase_device *kbdev = queue->group->kctx->kbdev;
 		u32 group_id = queue->group->csg_nr;
@@ -490,7 +500,7 @@ static void kbasep_csf_csg_active_dump_queue(struct kbasep_printer *kbpr, struct
 			kbasep_csf_csg_active_dump_cs_trace(queue->kctx, kbpr, group_id, stream_id);
 		else
 			kbasep_print(kbpr, "NO CS_TRACE\n");
-		kbasep_csf_csg_active_dump_cs_status_cmd_ptr(kbpr, queue, cmd_ptr);
+		kbasep_csf_csg_active_dump_cs_status_cmd_ptr(kbpr, queue, cmd_ptr, dump_cmd_words);
 	}
 }
 
@@ -499,9 +509,11 @@ static void kbasep_csf_csg_active_dump_queue(struct kbasep_printer *kbpr, struct
  *
  * @kbpr:  Pointer to printer instance.
  * @group: GPU group.
+ * @dump_cmd_words: When true, disassemble nearby command words; when false, header-only.
  */
 static void kbasep_csf_csg_active_dump_group(struct kbasep_printer *kbpr,
-					     struct kbase_queue_group *const group)
+					     struct kbase_queue_group *const group,
+					     bool dump_cmd_words)
 {
 	if (kbase_csf_scheduler_group_get_slot(group) >= 0) {
 		struct kbase_device *const kbdev = group->kctx->kbdev;
@@ -569,6 +581,47 @@ static void kbasep_csf_csg_active_dump_group(struct kbasep_printer *kbpr,
 				CSG_STATUS_EP_CURRENT_TILER_EP_GET(ep_c),
 				CSG_STATUS_EP_REQ_TILER_EP_GET(ep_r), exclusive, idle);
 		}
+				/* Dump shader core count and live power state to help determine
+				 * whether fragment endpoint starvation is caused by core
+				 * exhaustion. Static core count comes from gpu_props and needs no
+				 * GPU power; only the live register reads need GPU access.
+				 */
+				kbasep_print(
+						kbpr,
+						"CORES: num_cores=%u shader_present=0x%llx l2_present=0x%llx tiler_present=0x%llx\n",
+						kbdev->gpu_props.num_cores, kbdev->gpu_props.shader_present,
+						kbdev->gpu_props.l2_present, kbdev->gpu_props.tiler_present);
+				if (kbase_io_has_gpu(kbdev))
+						kbasep_print(
+								kbpr,
+								"CORES LIVE: shader_ready=0x%llx shader_pwrtrans=0x%llx tiler_ready=0x%llx l2_ready=0x%llx\n",
+								kbase_reg_read64(kbdev, GPU_CONTROL_ENUM(SHADER_READY)),
+								kbase_reg_read64(kbdev, GPU_CONTROL_ENUM(SHADER_PWRTRANS)),
+								kbase_reg_read64(kbdev, GPU_CONTROL_ENUM(TILER_READY)),
+								kbase_reg_read64(kbdev, GPU_CONTROL_ENUM(L2_READY)));
+				else
+						kbasep_print(kbpr, "CORES LIVE: GPU not accessible\n");
+
+		/* Dump shader core count and live power state to help determine
+		 * whether fragment endpoint starvation is caused by core
+		 * exhaustion. Static core count comes from gpu_props and needs no
+		 * GPU power; only the live register reads need GPU access.
+		 */
+		kbasep_print(
+			kbpr,
+			"CORES: num_cores=%u shader_present=0x%llx l2_present=0x%llx tiler_present=0x%llx\n",
+			kbdev->gpu_props.num_cores, kbdev->gpu_props.shader_present,
+			kbdev->gpu_props.l2_present, kbdev->gpu_props.tiler_present);
+		if (kbase_io_has_gpu(kbdev))
+			kbasep_print(
+				kbpr,
+				"CORES LIVE: shader_ready=0x%llx shader_pwrtrans=0x%llx tiler_ready=0x%llx l2_ready=0x%llx\n",
+				kbase_reg_read64(kbdev, GPU_CONTROL_ENUM(SHADER_READY)),
+				kbase_reg_read64(kbdev, GPU_CONTROL_ENUM(SHADER_PWRTRANS)),
+				kbase_reg_read64(kbdev, GPU_CONTROL_ENUM(TILER_READY)),
+				kbase_reg_read64(kbdev, GPU_CONTROL_ENUM(L2_READY)));
+		else
+			kbasep_print(kbpr, "CORES LIVE: GPU not accessible\n");
 
 	} else {
 		kbasep_print(kbpr, "GroupID, CSG NR, Run State, Priority\n");
@@ -582,7 +635,8 @@ static void kbasep_csf_csg_active_dump_group(struct kbasep_printer *kbpr,
 		kbasep_print(kbpr, "Bound queues:\n");
 
 		for (i = 0; i < BASEP_GPU_QUEUE_PER_QUEUE_GROUP_MAX; i++)
-			kbasep_csf_csg_active_dump_queue(kbpr, group->bound_queues[i]);
+			kbasep_csf_csg_active_dump_queue(kbpr, group->bound_queues[i],
+							 dump_cmd_words);
 	}
 }
 
@@ -669,7 +723,7 @@ int kbasep_csf_csg_dump_print(struct kbase_context *const kctx, struct kbasep_pr
 		if (!group)
 			continue;
 
-		kbasep_csf_csg_active_dump_group(kbpr, group);
+		kbasep_csf_csg_active_dump_group(kbpr, group, true);
 	}
 	kbase_csf_scheduler_unlock(kbdev);
 	mutex_unlock(&kctx->csf.lock);
@@ -677,7 +731,8 @@ int kbasep_csf_csg_dump_print(struct kbase_context *const kctx, struct kbasep_pr
 	return 0;
 }
 
-int kbasep_csf_csg_active_dump_print(struct kbase_device *kbdev, struct kbasep_printer *kbpr)
+static int kbasep_csf_csg_active_dump_print_common(struct kbase_device *kbdev,
+						  struct kbasep_printer *kbpr, bool dump_cmd_words)
 {
 	u32 csg_nr;
 	u32 num_groups;
@@ -701,9 +756,19 @@ int kbasep_csf_csg_active_dump_print(struct kbase_device *kbdev, struct kbasep_p
 
 		kbasep_print(kbpr, "Ctx %d_%d\n", group->kctx->tgid, group->kctx->id);
 
-		kbasep_csf_csg_active_dump_group(kbpr, group);
+		kbasep_csf_csg_active_dump_group(kbpr, group, dump_cmd_words);
 	}
 	kbase_csf_scheduler_unlock(kbdev);
 
 	return 0;
+}
+
+int kbasep_csf_csg_active_dump_print(struct kbase_device *kbdev, struct kbasep_printer *kbpr)
+{
+	return kbasep_csf_csg_active_dump_print_common(kbdev, kbpr, true);
+}
+
+int kbasep_csf_csg_active_dump_header_print(struct kbase_device *kbdev, struct kbasep_printer *kbpr)
+{
+	return kbasep_csf_csg_active_dump_print_common(kbdev, kbpr, false);
 }

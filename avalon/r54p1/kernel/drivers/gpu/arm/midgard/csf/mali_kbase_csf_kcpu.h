@@ -292,6 +292,11 @@ struct kbase_kcpu_command {
  *                              this queue for any fence objects associated with this queue.
  * @fence_signal_timeout:	Timer used for detect a fence signal command has
  *				been blocked for too long.
+ * @fence_dump_work:		Work item used to periodically dump on-slot CSG
+ *				header information while a fence-signal stays blocked.
+ * @fence_signal_dump_deadline:	jiffies value of the real fence-signal timeout
+ *				deadline; periodic CSG header dumps are emitted until
+ *				this deadline, after which the fence is force-signalled.
  * @fence_signal_pending_cnt:	Enqueued fence signal commands in the queue.
  */
 struct kbase_kcpu_command_queue {
@@ -318,6 +323,8 @@ struct kbase_kcpu_command_queue {
 	struct kbase_kcpu_dma_fence_meta *metadata;
 #endif /* CONFIG_SYNC_FILE */
 	struct timer_list fence_signal_timeout;
+	struct work_struct fence_dump_work;
+	unsigned long fence_signal_dump_deadline;
 	atomic_t fence_signal_pending_cnt;
 };
 

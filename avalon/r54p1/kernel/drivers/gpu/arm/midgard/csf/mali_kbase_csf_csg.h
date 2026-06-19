@@ -56,4 +56,18 @@ int kbasep_csf_csg_dump_print(struct kbase_context *const kctx, struct kbasep_pr
  */
 int kbasep_csf_csg_active_dump_print(struct kbase_device *kbdev, struct kbasep_printer *kbpr);
 
+/**
+ * kbasep_csf_csg_active_dump_header_print() - Dump on-slot gpu groups header info only.
+ *
+ * @kbdev: Pointer to the device.
+ * @kbpr: Pointer to printer instance.
+ *
+ * Same as kbasep_csf_csg_active_dump_print() but skips the per-queue command-word
+ * disassembly (only the CMD_PTR region header line is printed). Intended for lightweight,
+ * higher-frequency snapshots of the active groups' status.
+ *
+ * Return: Return 0 for dump successfully, or error code.
+ */
+int kbasep_csf_csg_active_dump_header_print(struct kbase_device *kbdev, struct kbasep_printer *kbpr);
+
 #endif /* _KBASE_CSF_CSG_H_ */

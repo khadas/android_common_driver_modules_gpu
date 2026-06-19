@@ -1290,8 +1290,9 @@ static int create_queue_group(struct kbase_context *const kctx,
 	group->fragment_max = create->in.fragment_max;
 	group->compute_max = create->in.compute_max;
 	group->csi_handlers = create->in.csi_handlers;
+	/* DEBUG: force all queue-groups to MEDIUM to test priority starvation. */
 	group->priority = kbase_csf_priority_queue_group_priority_to_relative(
-		kbase_csf_priority_check(kctx->kbdev, create->in.priority));
+		kbase_csf_priority_check(kctx->kbdev, BASE_QUEUE_GROUP_PRIORITY_MEDIUM));
 	group->doorbell_nr = KBASEP_USER_DB_NR_INVALID;
 	group->faulted = false;
 	group->cs_unrecoverable = false;
