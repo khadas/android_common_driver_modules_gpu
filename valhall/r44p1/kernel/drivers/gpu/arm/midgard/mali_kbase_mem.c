@@ -48,6 +48,7 @@
 #define VA_REGION_SLAB_NAME_SIZE (DEVNAME_SIZE + sizeof(VA_REGION_SLAB_NAME_PREFIX) + 1)
 
 extern bool dmabuf_uvm_realloc(struct dma_buf *dmabuf);
+extern bool dmabuf_uvm_updated(struct dma_buf *dmabuf);
 #if MALI_JIT_PRESSURE_LIMIT_BASE
 
 /*
@@ -5399,6 +5400,7 @@ struct kbase_ctx_ext_res_meta *kbase_sticky_resource_acquire(
 {
 	struct kbase_ctx_ext_res_meta *meta = NULL;
 	struct kbase_ctx_ext_res_meta *walker;
+	struct kbase_mem_phy_alloc *alloc;
 
 	lockdep_assert_held(&kctx->reg_lock);
 
@@ -5411,10 +5413,13 @@ struct kbase_ctx_ext_res_meta *kbase_sticky_resource_acquire(
 			meta = walker;
 			meta->ref++;
 			if (kbase_ctx_flag(kctx, KCTX_LAZY_MAP_UVM)) {
-				kbase_unmap_external_resource(kctx, meta->reg);
-				if (kbase_map_external_resource(kctx,
-					meta->reg, NULL))
-					goto fail_map;
+				alloc = reg->gpu_alloc;
+				if (dmabuf_uvm_updated(alloc->imported.umm.dma_buf)) {
+					kbase_unmap_external_resource(kctx, meta->reg);
+					if (kbase_map_external_resource(kctx,
+						meta->reg, NULL))
+						goto fail_map;
+				}
 			}
 			break;
 		}
