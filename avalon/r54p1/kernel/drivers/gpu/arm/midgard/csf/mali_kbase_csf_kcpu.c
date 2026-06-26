@@ -46,8 +46,6 @@ static DEFINE_SPINLOCK(kbase_csf_fence_lock);
  */
 #define FENCE_DUMP_PERIOD_MS 1000
 
-#define CONFIG_MALI_FENCE_DEBUG 1
-
 static int kbase_kcpu_map_import_prepare(struct kbase_kcpu_command_queue *kcpu_queue,
 					 struct base_kcpu_command_import_info *import_info,
 					 struct kbase_kcpu_command *current_command)
@@ -767,9 +765,6 @@ static int kbase_kcpu_cqs_wait_process(struct kbase_device *kbdev,
 				       struct kbase_kcpu_command_cqs_wait_info *cqs_wait)
 {
 	u32 i;
-	static unsigned long last_warn_time = 0;
-	unsigned long now = jiffies;
-	unsigned long warn_interval = msecs_to_jiffies(30000); // 30秒警告间隔
 
 	lockdep_assert_held(&queue->lock);
 
@@ -826,6 +821,11 @@ static int kbase_kcpu_cqs_wait_process(struct kbase_device *kbdev,
 		}
 	}
 
+#ifdef CONFIG_MALI_FENCE_DEBUG
+	static unsigned long last_warn_time = 0;
+	unsigned long now = jiffies;
+	unsigned long warn_interval = msecs_to_jiffies(30000); // 30秒警告间隔
+
 	// 只在阻塞时打印关键信息，且每30秒只打印一次
 	if (!bitmap_full(cqs_wait->signaled, cqs_wait->nr_objs)) {
 		// 检查是否需要打印警告（每30秒一次）
@@ -848,7 +848,7 @@ static int kbase_kcpu_cqs_wait_process(struct kbase_device *kbdev,
 			}
 		}
 	}
-
+#endif
 	/* For the queue to progress further, all cqs objects should get
 	 * signaled.
 	 */
