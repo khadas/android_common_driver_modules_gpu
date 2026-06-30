@@ -83,6 +83,14 @@ void kbase_clk_rate_trace_manager_gpu_active(struct kbase_device *kbdev);
 void kbase_clk_rate_trace_manager_gpu_idle(struct kbase_device *kbdev);
 
 /**
+ * kbase_clk_rate_trace_manager_periodic_notify - Periodically notify all
+ *                                                clock rate listeners.
+ *
+ * @kbdev:      Device pointer
+ */
+void kbase_clk_rate_trace_manager_periodic_notify(struct kbase_device *kbdev);
+
+/**
  * kbase_clk_rate_trace_manager_subscribe_no_lock() - Add freq change listener.
  *
  * @clk_rtm:    Clock rate manager instance.

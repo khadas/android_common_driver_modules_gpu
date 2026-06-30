@@ -289,6 +289,39 @@ void kbase_clk_rate_trace_manager_gpu_idle(struct kbase_device *kbdev)
 	spin_unlock_irqrestore(&clk_rtm->lock, flags);
 }
 
+void kbase_clk_rate_trace_manager_periodic_notify(struct kbase_device *kbdev)
+{
+	struct kbase_clk_rate_trace_manager *clk_rtm = &kbdev->pm.clk_rtm;
+	unsigned int i;
+	unsigned long flags;
+	static unsigned int notify_cnt;
+
+	/* Notify every 500ms (5 * DEFAULT_PM_DVFS_PERIOD) */
+	if (notify_cnt++ % 5)
+		return;
+
+	/* Skip if clk rate trace is not enabled or GPU is idle */
+	if (!clk_rtm->clk_rate_trace_ops || clk_rtm->gpu_idle)
+		return;
+
+	spin_lock_irqsave(&clk_rtm->lock, flags);
+
+	for (i = 0; i < BASE_MAX_NR_CLOCKS_REGULATORS; i++) {
+		struct kbase_clk_data *clk_data = clk_rtm->clks[i];
+
+		if (!clk_data)
+			break;
+
+		if (unlikely(!clk_data->clock_val))
+			continue;
+
+		kbase_clk_rate_trace_manager_notify_all(clk_rtm, clk_data->index,
+							clk_data->clock_val);
+	}
+
+	spin_unlock_irqrestore(&clk_rtm->lock, flags);
+}
+
 void kbase_clk_rate_trace_manager_notify_all(struct kbase_clk_rate_trace_manager *clk_rtm,
 					     u32 clk_index, unsigned long new_rate)
 {

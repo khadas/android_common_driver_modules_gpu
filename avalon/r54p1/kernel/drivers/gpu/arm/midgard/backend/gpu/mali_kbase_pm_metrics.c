@@ -87,6 +87,9 @@ static enum hrtimer_restart dvfs_callback(struct hrtimer *timer)
 
 	kbase_pm_get_dvfs_action(metrics->kbdev);
 
+	/* Keep gpu_frequency trace event up-to-date, even when the GPU frequency is unchanged */
+	kbase_clk_rate_trace_manager_periodic_notify(metrics->kbdev);
+
 	/* Set the new expiration time and restart (transition e) */
 	hrtimer_forward_now(timer, HR_TIMER_DELAY_MSEC(metrics->kbdev->pm.dvfs_period));
 	return HRTIMER_RESTART;
