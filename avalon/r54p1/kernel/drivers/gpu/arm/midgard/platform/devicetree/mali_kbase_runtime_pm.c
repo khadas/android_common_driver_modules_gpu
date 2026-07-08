@@ -39,6 +39,7 @@
 #define QCHANNEL_REG_CLK_EN      17  //q channel control, reg_clk_en, set 0 to open
 
 void *reg_base_reset = NULL;
+void *reg_base_gpu = NULL;
 static int first = 1;
 const int reg_bits[] = {
     QCHANNEL_REG_QREQN,
@@ -138,6 +139,16 @@ static void mali_reset(void)
 	}
 }
 
+#if IS_ENABLED(CONFIG_AMLOGIC_GPU_AVBC)
+u32 gpu_status_active_check(u32 reg)
+{
+	u32 reg_val;
+
+	reg_val = readl(reg_base_gpu + reg);
+	return reg_val;
+}
+#endif
+
 /*
  * 1.mali-reset;2.init pwr_override1;3.pwr_on one core manually
  */
@@ -191,6 +202,7 @@ static int pm_callback_power_on(struct kbase_device *kbdev)
 
 	struct mali_plat_info_t *mpdata  = (struct mali_plat_info_t *) kbdev->platform_context;
 	reg_base_reset = mpdata->reg_base_reset;
+	reg_base_gpu = kbdev->reg;
 
 
 	if (first == 0) goto out;

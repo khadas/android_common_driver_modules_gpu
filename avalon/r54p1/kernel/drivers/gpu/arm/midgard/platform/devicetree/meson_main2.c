@@ -46,15 +46,15 @@ struct kbase_device;
 //static int gpu_dvfs_probe(struct platform_device *pdev)
 int platform_dt_init_func(struct kbase_device *kbdev)
 {
-    struct device *dev = kbdev->dev;
+	struct device *dev = kbdev->dev;
 	struct platform_device *pdev = to_platform_device(dev);
 
 	int err = -1;
 
 	err = mali_meson_init_start(pdev);
-    mali_meson_init_finish(pdev);
-    mpgpu_class_init();
-    return err;
+	mali_meson_init_finish(pdev);
+	mpgpu_class_init();
+	return err;
 }
 
 //static int gpu_dvfs_remove(struct platform_device *pdev)
@@ -65,46 +65,39 @@ void platform_dt_term_func(struct kbase_device *kbdev)
 
 	printk("%s, %d\n", __FILE__, __LINE__);
 
-    mpgpu_class_exit();
+	mpgpu_class_exit();
 	mali_meson_uninit(pdev);
 
 }
 
 static u32 last_utilisation, last_util_gl_share, last_util_cl_share[2];
-#if 0 /* !MALI_USE_CSF */
-inline int kbase_platform_dvfs_event(struct kbase_device *kbdev, u32 utilisation,
-	u32 util_gl_share, u32 util_cl_share[2])
-{
-    last_utilisation = utilisation;
-    last_util_gl_share = util_gl_share;
-    last_util_cl_share[0] = util_cl_share[0];
-    last_util_cl_share[1] = util_cl_share[1];
-    mali_gpu_utilization_callback(utilisation*255/100);
-    return 1;
-}
-#else
 inline int kbase_platform_dvfs_event(struct kbase_device *kbdev, u32 utilisation)
 {
-    last_utilisation = utilisation;
-    mali_gpu_utilization_callback(utilisation*255/100);
-    return 1;
+	last_utilisation = utilisation;
+	mali_gpu_utilization_callback(utilisation*255/100);
+	return 1;
 }
-#endif
 
 u32 mpgpu_get_utilization(void)
 {
-    return last_utilisation;
+	return last_utilisation;
 }
 u32 mpgpu_get_util_gl_share(void)
 {
-    return last_util_gl_share;
+	return last_util_gl_share;
 }
 u32 mpgpu_get_util_cl_share(u32 *util)
 {
-    util[0] = last_util_cl_share[0];
-    util[1] = last_util_cl_share[1];
-    return 0;
+	util[0] = last_util_cl_share[0];
+	util[1] = last_util_cl_share[1];
+	return 0;
 }
+
+#if IS_ENABLED(CONFIG_AMLOGIC_GPU_AVBC)
+extern u32 gpu_status_active_check(u32 reg);
+extern void mffc_register_gpu_status_callback(u32 (*fn)(u32));
+extern void mffc_unregister_gpu_status_callback(void);
+#endif
 
 /* kbase->devfreq will be init in kbase_backend_late_init,
  * platform_init_func is called in kbase_device_early_init,
@@ -116,18 +109,24 @@ u32 mpgpu_get_util_cl_share(u32 *util)
  */
 int platform_late_dt_init_func(struct kbase_device *kbdev)
 {
-    mali_post_init();
-    return 0;
+	mali_post_init();
+#if IS_ENABLED(CONFIG_AMLOGIC_GPU_AVBC)
+	mffc_register_gpu_status_callback(gpu_status_active_check);
+#endif
+	return 0;
 }
 
 void platform_late_dt_term_func(struct kbase_device *kbdev)
 {
-    printk("%s, %d\n", __FILE__, __LINE__);
+#if IS_ENABLED(CONFIG_AMLOGIC_GPU_AVBC)
+	mffc_unregister_gpu_status_callback();
+#endif
+	printk("%s, %d\n", __FILE__, __LINE__);
 }
 
 struct kbase_platform_funcs_conf dt_funcs_conf = {
-    .platform_init_func = platform_dt_init_func,
-    .platform_term_func = platform_dt_term_func,
-    .platform_late_init_func = platform_late_dt_init_func,
-    .platform_late_term_func = platform_late_dt_term_func,
+	.platform_init_func = platform_dt_init_func,
+	.platform_term_func = platform_dt_term_func,
+	.platform_late_init_func = platform_late_dt_init_func,
+	.platform_late_term_func = platform_late_dt_term_func,
 };
