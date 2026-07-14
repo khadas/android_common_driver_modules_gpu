@@ -44,7 +44,7 @@ static DEFINE_SPINLOCK(kbase_csf_fence_lock);
  * this period so a lightweight on-slot CSG header dump is repeated across the
  * whole fence-signal timeout window until the configured deadline is reached.
  */
-#define FENCE_DUMP_PERIOD_MS 1000
+#define FENCE_DUMP_PERIOD_MS 3000
 
 static int kbase_kcpu_map_import_prepare(struct kbase_kcpu_command_queue *kcpu_queue,
 					 struct base_kcpu_command_import_info *import_info,
@@ -1924,7 +1924,8 @@ static void fence_signal_timeout_cb(struct timer_list *timer)
 		if (fence)
 			kbase_fence_put(fence);
 		if (atomic_read(&kctx->kbdev->fence_signal_timeout_enabled)) {
-			queue_work(kctx->csf.kcpu_queues.kcpu_wq, &kcpu_queue->fence_dump_work);
+			if (IS_ENABLED(CONFIG_MALI_FENCE_DEBUG))
+				queue_work(kctx->csf.kcpu_queues.kcpu_wq, &kcpu_queue->fence_dump_work);
 			mod_timer(&kcpu_queue->fence_signal_timeout,
 				  jiffies + msecs_to_jiffies(FENCE_DUMP_PERIOD_MS));
 		}
@@ -2382,7 +2383,8 @@ static int delete_queue(struct kbase_context *kctx, u32 id)
 		cancel_work_sync(&queue->timeout_work);
 
 		del_timer_sync(&queue->fence_signal_timeout);
-		cancel_work_sync(&queue->fence_dump_work);
+		if (IS_ENABLED(CONFIG_MALI_FENCE_DEBUG))
+			cancel_work_sync(&queue->fence_dump_work);
 
 		/*
 		 * Drain a pending request to process this queue in
@@ -3156,7 +3158,8 @@ int kbase_csf_kcpu_queue_new(struct kbase_context *kctx, struct kbase_ioctl_kcpu
 		atomic_inc(&kctx->kbdev->live_fence_metadata);
 		atomic_set(&queue->fence_signal_pending_cnt, 0);
 		kbase_timer_setup(&queue->fence_signal_timeout, fence_signal_timeout_cb);
-		INIT_WORK(&queue->fence_dump_work, fence_dump_worker);
+		if (IS_ENABLED(CONFIG_MALI_FENCE_DEBUG))
+			INIT_WORK(&queue->fence_dump_work, fence_dump_worker);
 	}
 
 	if (IS_ENABLED(CONFIG_MALI_FENCE_DEBUG))
