@@ -344,6 +344,7 @@ static u32 get_mali_utilization(void)
 
 #ifdef CONFIG_AMLOGIC_GPU_THERMAL
 #ifdef CONFIG_DEVFREQ_THERMAL
+extern bool mali_dmc_reset_status_get(void);
 extern u64 kbase_pm_get_ready_cores(struct kbase_device *kbdev, enum kbase_pm_core_type type);
 static u32 mali_get_online_pp(void)
 {
@@ -356,7 +357,7 @@ static u32 mali_get_online_pp(void)
     struct kbase_device *kbdev = dev_get_drvdata(&ptr_plt_dev->dev);
 
     spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
-    if (!kbdev->pm.backend.gpu_powered) {
+    if (!kbdev->pm.backend.gpu_powered || mali_dmc_reset_status_get()) {
         spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
         return 0;
     }

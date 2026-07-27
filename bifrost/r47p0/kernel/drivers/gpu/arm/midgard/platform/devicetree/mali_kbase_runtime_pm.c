@@ -322,6 +322,17 @@ static void mali_reset_high(void)
 	}
 }
 
+static bool gpu_in_dmc_reset = false;
+void mali_dmc_reset_status_set(bool in_reset)
+{
+	WRITE_ONCE(gpu_in_dmc_reset, in_reset);
+}
+
+bool mali_dmc_reset_status_get(void)
+{
+	return READ_ONCE(gpu_in_dmc_reset);
+}
+
 /* 1:skip dmc reset, 0:dmc reset done*/
 int mali_reset_top_dmc(struct kbase_device *kbdev)
 {
@@ -332,6 +343,7 @@ int mali_reset_top_dmc(struct kbase_device *kbdev)
 		dev_info(kbdev->dev, "no dmc reset config,skip dmc reset");
 		return 1;
 	}
+	mali_dmc_reset_status_set(true);
 	get_dmc_gpu_status();
 	dev_info(kbdev->dev, "gpu reset top and dmc start");
 	dev_info(kbdev->dev, "gpu reset top to 0");
@@ -346,6 +358,7 @@ int mali_reset_top_dmc(struct kbase_device *kbdev)
 	Mali_WrReg(GPU_CONTROL_REG(PWR_KEY), 0x2968A819);
 	Mali_WrReg(GPU_CONTROL_REG(PWR_OVERRIDE1), 0xfff | (0x20<<16));
 	Mali_pwr_on_with_kdev(kbdev, 0x1);
+	mali_dmc_reset_status_set(false);
 	dev_info(kbdev->dev, "gpu hw init end");
 	dev_info(kbdev->dev, "gpu reset top and dmc end");
 	return 0;
