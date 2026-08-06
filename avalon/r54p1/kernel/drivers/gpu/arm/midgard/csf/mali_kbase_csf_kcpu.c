@@ -40,11 +40,6 @@ static DEFINE_SPINLOCK(kbase_csf_fence_lock);
 #endif
 
 #define FENCE_WAIT_TIMEOUT_MS 3000
-/* While a fence-signal command stays blocked, re-arm the fence-signal timer at
- * this period so a lightweight on-slot CSG header dump is repeated across the
- * whole fence-signal timeout window until the configured deadline is reached.
- */
-#define FENCE_DUMP_PERIOD_MS 3000
 
 static int kbase_kcpu_map_import_prepare(struct kbase_kcpu_command_queue *kcpu_queue,
 					 struct base_kcpu_command_import_info *import_info,
@@ -779,6 +774,7 @@ static int kbase_kcpu_cqs_wait_process(struct kbase_device *kbdev,
 			bool sig_set;
 			u32 *evt = (u32 *)kbase_phy_alloc_mapping_get(
 				queue->kctx, cqs_wait->objs[i].addr, &mapping);
+
 			if (!queue->command_started) {
 				KBASE_TLSTREAM_TL_KBASE_KCPUQUEUE_EXECUTE_CQS_WAIT_START(kbdev,
 											 queue);
@@ -821,34 +817,6 @@ static int kbase_kcpu_cqs_wait_process(struct kbase_device *kbdev,
 		}
 	}
 
-#ifdef CONFIG_MALI_FENCE_DEBUG
-	static unsigned long last_warn_time = 0;
-	unsigned long now = jiffies;
-	unsigned long warn_interval = msecs_to_jiffies(30000); // 30秒警告间隔
-
-	// 只在阻塞时打印关键信息，且每30秒只打印一次
-	if (!bitmap_full(cqs_wait->signaled, cqs_wait->nr_objs)) {
-		// 检查是否需要打印警告（每30秒一次）
-		if (time_after(now, last_warn_time + warn_interval)) {
-			last_warn_time = now;
-			dev_warn(kbdev->dev,
-				"[CQS_BLOCKED_WARN] 队列 %u CQS等待阻塞超过30秒: 已触发 %d/%d",
-				queue->id,
-				bitmap_weight(cqs_wait->signaled, cqs_wait->nr_objs),
-				cqs_wait->nr_objs);
-
-			// 只打印第一个未触发的对象
-			for (u32 j = 0; j < cqs_wait->nr_objs; j++) {
-				if (!test_bit(j, cqs_wait->signaled)) {
-					dev_warn(kbdev->dev,
-						"[CQS_BLOCKED_OBJ_WARN] 未触发对象 %d: addr=%#llx, val=%u",
-						j, cqs_wait->objs[j].addr, cqs_wait->objs[j].val);
-					break; // 只打印第一个
-				}
-			}
-		}
-	}
-#endif
 	/* For the queue to progress further, all cqs objects should get
 	 * signaled.
 	 */
@@ -980,19 +948,9 @@ static void kbase_kcpu_cqs_set_process(struct kbase_device *kbdev,
 				 cqs_set->objs[i].addr);
 			queue->has_error = true;
 		} else {
-			u32 old_val = evt[BASEP_EVENT32_VAL_OFFSET / sizeof(u32)];
-			u32 new_val = old_val + 1;
-
 			evt[BASEP_EVENT32_ERR_OFFSET / sizeof(u32)] = queue->has_error;
 			/* Set to signaled */
-			dev_dbg_ratelimited(kbdev->dev,
-		        "[CQS_SET_DEBUG] 队列 %u (ctx %d_%d) CQS设置: 地址=%#llx, 旧值=%u, 新值=%u, 映射成功=%d",
-		        queue->id, queue->kctx->tgid, queue->kctx->id,
-		        cqs_set->objs[i].addr,
-		        old_val,
-		        new_val,
-		        evt ? 1 : 0);
-			evt[BASEP_EVENT32_VAL_OFFSET / sizeof(u32)] = new_val;
+			evt[BASEP_EVENT32_VAL_OFFSET / sizeof(u32)]++;
 			kbase_phy_alloc_mapping_put(queue->kctx, mapping);
 
 			KBASE_KTRACE_ADD_CSF_KCPU(kbdev, KCPU_CQS_SET, queue, cqs_set->objs[i].addr,
@@ -1270,15 +1228,9 @@ static void kbasep_kcpu_cqs_do_set_operation_32(struct kbase_kcpu_command_queue 
 
 	switch (operation) {
 	case BASEP_CQS_SET_OPERATION_ADD:
-		dev_dbg_ratelimited(kbdev->dev,
-			"[FENCE_DEBUG] CQS操作执行: ADD %u 到地址 %px, 旧值=%u, 新值=%u",
-			(u32)val, (void *)evt, *(u32 *)evt, *(u32 *)evt + (u32)val);
 		*(u32 *)evt += (u32)val;
 		break;
 	case BASEP_CQS_SET_OPERATION_SET:
-		dev_dbg_ratelimited(kbdev->dev,
-			"[FENCE_DEBUG] CQS操作执行: SET 地址 %px = %u (旧值=%u)",
-			(void *)evt, (u32)val, *(u32 *)evt);
 		*(u32 *)evt = val;
 		break;
 	default:
@@ -1331,14 +1283,6 @@ static void kbase_kcpu_cqs_set_operation_process(
 			queue->has_error = true;
 		} else {
 			struct base_cqs_set_operation_info *obj = &cqs_set_operation->objs[i];
-			dev_dbg_ratelimited(kbdev->dev,
-					"[FENCE_DEBUG] 队列 %u (ctx %d_%d) CQS操作准备: 地址=%#llx, 操作=%s, 值=%llu, 数据类型=%s",
-					queue->id, queue->kctx->tgid, queue->kctx->id,
-					obj->addr,
-					(obj->operation == BASEP_CQS_SET_OPERATION_ADD) ? "ADD" :
-					(obj->operation == BASEP_CQS_SET_OPERATION_SET) ? "SET" : "UNKNOWN",
-					obj->val,
-					(obj->data_type == BASEP_CQS_DATA_TYPE_U32) ? "U32" : "U64");
 
 			switch (obj->data_type) {
 			default:
@@ -1444,7 +1388,6 @@ static void kbase_csf_fence_wait_callback(struct dma_fence *fence, struct dma_fe
 	struct kbase_kcpu_command_queue *kcpu_queue = fence_info->kcpu_queue;
 	struct kbase_context *const kctx = kcpu_queue->kctx;
 
-
 #ifdef CONFIG_MALI_FENCE_DEBUG
 	/* Fence gets signaled. Deactivate the timer for fence-wait timeout */
 	del_timer(&kcpu_queue->fence_timeout);
@@ -1491,31 +1434,6 @@ static void kbasep_kcpu_fence_wait_cancel(struct kbase_kcpu_command_queue *kcpu_
 }
 
 /**
- * fence_dump_worker() - Dump on-slot CSG header info for a blocked fence-signal
- *
- * @data: Work item embedded in the kcpu command queue.
- *
- * Runs in workqueue (process) context so it can safely take the scheduler lock
- * and sleep. Prints only the CSG/queue header information (no command-word
- * disassembly) so the dump stays lightweight enough to be repeated every
- * FENCE_DUMP_PERIOD_MS while a fence-signal command stays blocked.
- */
-static void fence_dump_worker(struct work_struct *data)
-{
-	struct kbase_kcpu_command_queue *kcpu_queue =
-		container_of(data, struct kbase_kcpu_command_queue, fence_dump_work);
-	struct kbase_device *kbdev = kcpu_queue->kctx->kbdev;
-	struct kbasep_printer *kbpr;
-
-	kbpr = kbasep_printer_buffer_init(kbdev, KBASEP_PRINT_TYPE_DEV_WARN);
-	if (kbpr) {
-		kbasep_csf_csg_active_dump_header_print(kbdev, kbpr);
-		kbasep_printer_buffer_flush(kbpr);
-		kbasep_printer_term(kbpr);
-	}
-}
-
-/**
  * fence_timeout_callback() - Timeout callback function for fence-wait
  *
  * @timer: Timer struct
@@ -1533,10 +1451,6 @@ static void fence_timeout_callback(struct timer_list *timer)
 	struct kbase_kcpu_command_fence_info *fence_info;
 	struct dma_fence *fence;
 	struct kbase_sync_fence_info info;
-	dev_warn(kctx->kbdev->dev,
-			"[FENCE_TIMEOUT] 队列 %u (ctx %d_%d) FENCE_WAIT超时! 命令类型=%d",
-			kcpu_queue->id, kctx->tgid, kctx->id,
-			cmd->type);
 
 	if (cmd->type != BASE_KCPU_COMMAND_TYPE_FENCE_WAIT) {
 		dev_err(kctx->kbdev->dev,
@@ -1554,30 +1468,20 @@ static void fence_timeout_callback(struct timer_list *timer)
 		return;
 	}
 
-	dev_dbg(kctx->kbdev->dev,
-		"FENCE_TIMEOUT: ctx:%d_%d queue:%u fence[%px] context#seqno:%s flags:0x%lx",
-		kctx->tgid, kctx->id, kcpu_queue->id, fence, info.name, fence->flags);
-	dev_dbg(kctx->kbdev->dev,
-		"FENCE_TIMEOUT: context:%llu seqno:%llu error:%d",
-		fence->context, fence->seqno, fence->error);
-
 	kbase_sync_fence_info_get(fence, &info);
 
 	if (info.status == 1) {
 		enqueue_kcpuq_work(kcpu_queue);
 	} else if (info.status == 0) {
-		dev_err(kctx->kbdev->dev,
-			"FENCE_TIMEOUT_DETECTED: ctx:%d_%d queue:%u fence[%px] context#seqno:%s",
-			kctx->tgid, kctx->id, kcpu_queue->id, fence, info.name);
-
-		dev_err(kctx->kbdev->dev,
-			"FENCE_TIMEOUT_DETAILS: context:%llu seqno:%llu flags:0x%lx timeout_ms:%u",
-			(unsigned long long)fence->context, fence->seqno, fence->flags,
-			FENCE_WAIT_TIMEOUT_MS);
+		dev_warn(kctx->kbdev->dev, "fence has not yet signalled in %ums",
+			 FENCE_WAIT_TIMEOUT_MS);
+		dev_warn(kctx->kbdev->dev,
+			 "ctx:%d_%d kcpu queue:%u still waiting for fence[%pK] context#seqno:%s",
+			 kctx->tgid, kctx->id, kcpu_queue->id, fence, info.name);
 	} else {
-		dev_err(kctx->kbdev->dev, "fence has got error");
-		dev_err(kctx->kbdev->dev,
-			 "ctx:%d_%d kcpu queue:%u faulty fence[%px] context#seqno:%s error(%d)",
+		dev_warn(kctx->kbdev->dev, "fence has got error");
+		dev_warn(kctx->kbdev->dev,
+			 "ctx:%d_%d kcpu queue:%u faulty fence[%pK] context#seqno:%s error(%d)",
 			 kctx->tgid, kctx->id, kcpu_queue->id, fence, info.name, info.status);
 	}
 
@@ -1594,12 +1498,6 @@ static void fence_timeout_callback(struct timer_list *timer)
  */
 static void fence_wait_timeout_start(struct kbase_kcpu_command_queue *cmd)
 {
-/*
-	struct kbase_context *const kctx = cmd->kctx;
-	dev_err(kctx->kbdev->dev,
-		"FENCE_TIMEOUT_START: ctx:%d_%d queue:%u timeout_ms:%u",
-		kctx->tgid, kctx->id, cmd->id, FENCE_WAIT_TIMEOUT_MS);
-*/
 	mod_timer(&cmd->fence_timeout, jiffies + msecs_to_jiffies(FENCE_WAIT_TIMEOUT_MS));
 }
 
@@ -1621,25 +1519,13 @@ static int kbase_kcpu_fence_wait_process(struct kbase_kcpu_command_queue *kcpu_q
 
 	lockdep_assert_held(&kcpu_queue->lock);
 
-	dev_dbg_ratelimited(kctx->kbdev->dev,
-			"[FENCE_DEBUG] 队列 %u (ctx %d_%d) FENCE_WAIT开始: fence=%px, timeout=%ums",
-			kcpu_queue->id, kctx->tgid, kctx->id,
-			fence_info->fence,
-			FENCE_WAIT_TIMEOUT_MS);
-
-	if (WARN_ON(!fence_info->fence)) {
-		dev_err(kctx->kbdev->dev,
-			"FENCE_WAIT_PROCESS_ERROR: ctx:%d_%d queue:%u - NULL fence",
-			kctx->tgid, kctx->id, kcpu_queue->id);
+	if (WARN_ON(!fence_info->fence))
 		return -EINVAL;
-	}
+
 	fence = fence_info->fence;
 
 	if (kcpu_queue->fence_wait_processed) {
 		fence_status = dma_fence_get_status(fence);
-		dev_dbg(kctx->kbdev->dev,
-			"FENCE_WAIT_PROCESS: fence already processed, status:%d",
-			fence_status);
 	} else {
 		int cb_err;
 
@@ -1652,8 +1538,6 @@ static int kbase_kcpu_fence_wait_process(struct kbase_kcpu_command_queue *kcpu_q
 		fence_status = cb_err;
 		if (cb_err == 0) {
 			kcpu_queue->fence_wait_processed = true;
-			dev_dbg(kctx->kbdev->dev,
-				"FENCE_WAIT_PROCESS: callback added successfully, starting timeout timer");
 			if (IS_ENABLED(CONFIG_MALI_FENCE_DEBUG))
 				fence_wait_timeout_start(kcpu_queue);
 		} else if (cb_err == -ENOENT) {
@@ -1662,7 +1546,7 @@ static int kbase_kcpu_fence_wait_process(struct kbase_kcpu_command_queue *kcpu_q
 				struct kbase_sync_fence_info info;
 
 				kbase_sync_fence_info_get(fence, &info);
-				dev_dbg(
+				dev_warn(
 					kctx->kbdev->dev,
 					"Unexpected status for fence %s of ctx:%d_%d kcpu queue:%u",
 					info.name, kctx->tgid, kctx->id, kcpu_queue->id);
@@ -1670,15 +1554,9 @@ static int kbase_kcpu_fence_wait_process(struct kbase_kcpu_command_queue *kcpu_q
 
 			KBASE_KTRACE_ADD_CSF_KCPU(kctx->kbdev, KCPU_FENCE_WAIT_END, kcpu_queue,
 						  fence->context, fence->seqno);
-			dev_dbg(kctx->kbdev->dev,
-				"FENCE_WAIT_PROCESS: fence already signalled (ENOENT), status:%d",
-				fence_status);
 		} else {
 			KBASE_KTRACE_ADD_CSF_KCPU(kctx->kbdev, KCPU_FENCE_WAIT_END, kcpu_queue,
 						  fence->context, fence->seqno);
-			dev_dbg(kctx->kbdev->dev,
-				"FENCE_WAIT_PROCESS: failed to add callback, error:%d",
-				cb_err);
 		}
 	}
 
@@ -1703,33 +1581,16 @@ static int kbase_kcpu_fence_wait_prepare(struct kbase_kcpu_command_queue *kcpu_q
 {
 	struct dma_fence *fence_in;
 	struct base_fence fence;
-	struct kbase_context *const kctx = kcpu_queue->kctx;
 
 	lockdep_assert_held(&kcpu_queue->lock);
 
-	if (copy_from_user(&fence, u64_to_user_ptr(fence_info->fence), sizeof(fence))) {
-		dev_err(kctx->kbdev->dev,
-			"FENCE_WAIT_PREPARE_ERROR: copy_from_user failed for fence info");
+	if (copy_from_user(&fence, u64_to_user_ptr(fence_info->fence), sizeof(fence)))
 		return -ENOMEM;
-	}
-
-	dev_dbg(kctx->kbdev->dev,
-		"[FENCE_CREATE] 队列 %u (ctx %d_%d) 获取fence fd:%d",
-		kcpu_queue->id, kctx->tgid, kctx->id, fence.basep.fd);
 
 	fence_in = sync_file_get_fence(fence.basep.fd);
 
-	if (!fence_in) {
-		dev_err(kctx->kbdev->dev,
-			"FENCE_WAIT_PREPARE_ERROR: failed to get fence from fd:%d",
-			fence.basep.fd);
+	if (!fence_in)
 		return -ENOENT;
-	}
-
-	dev_dbg(kctx->kbdev->dev,
-		"[FENCE_CREATE] 队列 %u (ctx %d_%d) fence创建成功: fence=%px, context=%llu, seqno=%llu",
-		kcpu_queue->id, kctx->tgid, kctx->id, fence_in,
-		fence_in->context, fence_in->seqno);
 
 	current_command->type = BASE_KCPU_COMMAND_TYPE_FENCE_WAIT;
 	current_command->info.fence.fence = fence_in;
@@ -1750,18 +1611,9 @@ static void fence_signal_timeout_start(struct kbase_kcpu_command_queue *kcpu_que
 {
 	struct kbase_device *kbdev = kcpu_queue->kctx->kbdev;
 	unsigned int wait_ms = kbdev->kcpu_fence_signal_timeout_ms;
-	unsigned int period_ms = min_t(unsigned int, wait_ms, FENCE_DUMP_PERIOD_MS);
 
-	if (atomic_read(&kbdev->fence_signal_timeout_enabled)) {
-		/* Record the real fence-signal timeout deadline, then fire the timer
-		 * every FENCE_DUMP_PERIOD_MS so a lightweight on-slot CSG header dump
-		 * can be emitted periodically while the fence-signal stays blocked.
-		 * The force-signal action is only taken once the deadline is reached.
-		 */
-		kcpu_queue->fence_signal_dump_deadline = jiffies + msecs_to_jiffies(wait_ms);
-		mod_timer(&kcpu_queue->fence_signal_timeout,
-			  jiffies + msecs_to_jiffies(period_ms));
-	}
+	if (atomic_read(&kbdev->fence_signal_timeout_enabled))
+		mod_timer(&kcpu_queue->fence_signal_timeout, jiffies + msecs_to_jiffies(wait_ms));
 }
 
 static void
@@ -1801,12 +1653,12 @@ static int kbase_kcpu_fence_force_signal_process(struct kbase_kcpu_command_queue
 
 #if (KERNEL_VERSION(5, 1, 0) > LINUX_VERSION_CODE)
 	dev_info(kctx->kbdev->dev,
-		 "ctx:%d_%d kcpu queue[%px]:%u signal fence[%px] context#seqno:%llu#%u\n",
+		 "ctx:%d_%d kcpu queue[%pK]:%u signal fence[%pK] context#seqno:%llu#%u\n",
 		 kctx->tgid, kctx->id, kcpu_queue, kcpu_queue->id, fence_info->fence,
 		 fence_info->fence->context, fence_info->fence->seqno);
 #else
 	dev_info(kctx->kbdev->dev,
-		 "ctx:%d_%d kcpu queue[%px]:%u signal fence[%px] context#seqno:%llu#%llu\n",
+		 "ctx:%d_%d kcpu queue[%pK]:%u signal fence[%pK] context#seqno:%llu#%llu\n",
 		 kctx->tgid, kctx->id, kcpu_queue, kcpu_queue->id, fence_info->fence,
 		 fence_info->fence->context, fence_info->fence->seqno);
 #endif
@@ -1841,16 +1693,11 @@ static void kcpu_force_signal_fence(struct kbase_kcpu_command_queue *kcpu_queue)
 				continue;
 
 			fence = kbase_fence_get(&cmd->info.fence);
-			if (!fence) {
-				dev_err(kctx->kbdev->dev,
-					"FENCE_FORCE_SIGNAL_SKIP: fence already NULL, cmd:%d context:%llu seqno:%llu",
-					i + 1, fence->context,
-					fence->seqno);
-				continue;
-			}
-			dev_dbg(kctx->kbdev->dev,
-				"kbase KCPU[%px] cmd%d fence[%px] force signaled\n", kcpu_queue,
-				i + 1, fence);
+
+			dev_info(kctx->kbdev->dev,
+				 "kbase KCPU[%pK] cmd%d fence[%pK] force signaled\n", kcpu_queue,
+				 i + 1, fence);
+
 			/* set ETIMEDOUT error flag before signal the fence*/
 			dma_fence_set_error_helper(fence, -ETIMEDOUT);
 			kbase_fence_put(fence);
@@ -1874,8 +1721,8 @@ static void kcpu_force_signal_fence(struct kbase_kcpu_command_queue *kcpu_queue)
 	atomic_set(&kcpu_queue->fence_signal_pending_cnt, 0);
 #ifdef CONFIG_MALI_FENCE_DEBUG
 	del = del_timer_sync(&kcpu_queue->fence_signal_timeout);
-	dev_info(kctx->kbdev->dev, "kbase KCPU [%px] delete fence signal timeout timer ret: %d",
-			kcpu_queue, del);
+	dev_info(kctx->kbdev->dev, "kbase KCPU [%pK] delete fence signal timeout timer ret: %d",
+		 kcpu_queue, del);
 #else
 	del_timer_sync(&kcpu_queue->fence_signal_timeout);
 #endif
@@ -1891,7 +1738,7 @@ static void kcpu_queue_force_fence_signal(struct kbase_kcpu_command_queue *kcpu_
 	 * global configuration option is set.
 	 */
 	if (atomic_read(&kctx->kbdev->fence_signal_timeout_enabled) &&
-		atomic_read(&kcpu_queue->fence_signal_pending_cnt) > 1)
+	    atomic_read(&kcpu_queue->fence_signal_pending_cnt) > 1)
 		fence_signal_timeout_start(kcpu_queue);
 	kcpu_force_signal_fence(kcpu_queue);
 	mutex_unlock(&kcpu_queue->lock);
@@ -1911,129 +1758,6 @@ static void fence_signal_timeout_cb(struct timer_list *timer)
 	struct kbase_kcpu_command_queue *kcpu_queue =
 		container_of(timer, struct kbase_kcpu_command_queue, fence_signal_timeout);
 	struct kbase_context *const kctx = kcpu_queue->kctx;
-	struct kbase_kcpu_command *cmd = &kcpu_queue->commands[kcpu_queue->start_offset];
-	struct dma_fence *fence = kbase_fence_get(&cmd->info.fence);
-
-	/* While the fence-signal remains blocked but the real timeout deadline has
-	 * not been reached yet, only emit a lightweight periodic on-slot CSG header
-	 * dump and re-arm the timer. This captures how the GPU CSG/queue state
-	 * evolves across the whole fence-signal timeout window, instead of only at
-	 * the final force-signal point.
-	 */
-	if (time_before(jiffies, kcpu_queue->fence_signal_dump_deadline)) {
-		if (fence)
-			kbase_fence_put(fence);
-		if (atomic_read(&kctx->kbdev->fence_signal_timeout_enabled)) {
-			if (IS_ENABLED(CONFIG_MALI_FENCE_DEBUG))
-				queue_work(kctx->csf.kcpu_queues.kcpu_wq, &kcpu_queue->fence_dump_work);
-			mod_timer(&kcpu_queue->fence_signal_timeout,
-				  jiffies + msecs_to_jiffies(FENCE_DUMP_PERIOD_MS));
-		}
-		return;
-	}
-
-	dev_warn(kctx->kbdev->dev,
-		"[FENCE_SIGNAL_TIMEOUT] 队列 %u (ctx %d_%d) FENCE_SIGNAL超时! "
-		"fence=%px, context=%llu, seqno=%llu, 等待时间=%ums",
-		kcpu_queue->id, kctx->tgid, kctx->id,
-		fence,
-		fence ? fence->context : 0,
-		fence ? fence->seqno : 0,
-		kctx->kbdev->kcpu_fence_signal_timeout_ms);
-
-	// 详细的CQS等待调试信息 - 只在超时时打印
-	mutex_lock(&kcpu_queue->lock);
-	for (int i = 0; i != kcpu_queue->num_pending_cmds; ++i) {
-		struct kbase_kcpu_command *cmd =
-			&kcpu_queue->commands[(u8)(kcpu_queue->start_offset + i)];
-
-		if (cmd->type == BASE_KCPU_COMMAND_TYPE_CQS_WAIT) {
-			dev_warn(kctx->kbdev->dev,
-				"[FENCE_TIMEOUT_CQS_DETAIL] cmd%d: CQS等待阻塞, 已触发 %d/%d, nr_objs=%d",
-				i + 1,
-				bitmap_weight(cmd->info.cqs_wait.signaled, cmd->info.cqs_wait.nr_objs),
-				cmd->info.cqs_wait.nr_objs,
-				cmd->info.cqs_wait.nr_objs);
-
-			// 检查每个CQS对象的当前状态
-			for (int j = 0; j < cmd->info.cqs_wait.nr_objs; j++) {
-				struct kbase_vmap_struct *mapping;
-				u32 *evt = (u32 *)kbase_phy_alloc_mapping_get(
-					kcpu_queue->kctx, cmd->info.cqs_wait.objs[j].addr, &mapping);
-
-				if (evt) {
-					u32 current_val = evt[BASEP_EVENT32_VAL_OFFSET / sizeof(u32)];
-					u32 expected_val = cmd->info.cqs_wait.objs[j].val;
-					bool signaled = test_bit(j, cmd->info.cqs_wait.signaled);
-
-					dev_warn(kctx->kbdev->dev,
-						"[FENCE_TIMEOUT_CQS_STATE] 对象 %d: addr=%#llx, 期望值=%u, 当前值=%u, 差值=%d, 已触发=%d",
-						j, cmd->info.cqs_wait.objs[j].addr,
-						expected_val, current_val,
-						(int)current_val - (int)expected_val,
-						signaled ? 1 : 0);
-
-					kbase_phy_alloc_mapping_put(kcpu_queue->kctx, mapping);
-				} else {
-					dev_warn(kctx->kbdev->dev,
-						"[FENCE_TIMEOUT_CQS_ERROR] 对象 %d: addr=%#llx 映射失败",
-						j, cmd->info.cqs_wait.objs[j].addr);
-				}
-			}
-		}
-	}
-	mutex_unlock(&kcpu_queue->lock);
-
-	if (fence) {
-		dev_info(kctx->kbdev->dev,
-			"[FENCE_SIGNAL_TIMEOUT_DEBUG] fence=%px, ops=%px, flags=0x%lx",
-			fence, fence->ops, fence->flags);
-
-		// 检查fence的依赖关系
-		if (fence->ops->get_driver_name) {
-			dev_info(kctx->kbdev->dev,
-				"[FENCE_SIGNAL_TIMEOUT_DEBUG] driver=%s",
-				fence->ops->get_driver_name(fence));
-		}
-	}
-
-	dev_info(kctx->kbdev->dev,
-		"[FENCE_SIGNAL_TIMEOUT_DETAILS] 队列 %u 状态: pending_cmds=%d, fence_signal_pending_cnt=%d, has_error=%d",
-		kcpu_queue->id, kcpu_queue->num_pending_cmds,
-		atomic_read(&kcpu_queue->fence_signal_pending_cnt),
-		kcpu_queue->has_error);
-
-	// 检查队列中的 fence 状态
-	mutex_lock(&kcpu_queue->lock);
-	for (int i = 0; i != kcpu_queue->num_pending_cmds; ++i) {
-		struct kbase_kcpu_command *cmd =
-		&kcpu_queue->commands[(u8)(kcpu_queue->start_offset + i)];
-
-		if (cmd->type == BASE_KCPU_COMMAND_TYPE_CQS_WAIT ||
-			cmd->type == BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION) {
-			dev_info(kctx->kbdev->dev,
-				"[FENCE_SIGNAL_TIMEOUT_DEBUG] cmd%d: CQS等待可能阻塞fence signal",
-				i + 1);
-		}
-		if (cmd->type == BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL) {
-			if (fence) {
-				dev_info(kctx->kbdev->dev,
-					"[FENCE_SIGNAL_TIMEOUT_DETAILS] cmd%d: fence=%px, context=%llu, seqno=%llu, "
-					"signaled=%d, error=%d, name=%s",
-					i + 1, fence, (unsigned long long)fence->context, fence->seqno,
-					dma_fence_is_signaled(fence),
-					fence->error,
-					fence->ops->get_driver_name ? fence->ops->get_driver_name(fence) : "unknown");
-				kbase_fence_put(fence);
-			} else {
-			dev_err(kctx->kbdev->dev,
-				"[FENCE_SIGNAL_TIMEOUT_DETAILS] cmd%d - NULL fence",
-				i + 1);
-			}
-		}
-	}
-	mutex_unlock(&kcpu_queue->lock);
-
 #ifdef CONFIG_MALI_FENCE_DEBUG
 	dev_warn(kctx->kbdev->dev, "kbase KCPU fence signal timeout callback triggered");
 #endif
@@ -2052,17 +1776,13 @@ static int kbasep_kcpu_fence_signal_process(struct kbase_kcpu_command_queue *kcp
 	if (kbase_kcpu_command_fence_has_force_signaled(fence_info))
 		return 0;
 
-	if (WARN_ON(!fence_info->fence)) {
-		dev_err(kctx->kbdev->dev,
-		"FENCE_SIGNAL_PROCESS_ERROR: ctx:%d_%d queue:%u - NULL fence",
-		kctx->tgid, kctx->id, kcpu_queue->id);
+	if (WARN_ON(!fence_info->fence))
 		return -EINVAL;
-	}
 
 	ret = dma_fence_signal(fence_info->fence);
 
 	if (unlikely(ret < 0)) {
-		dev_err(kctx->kbdev->dev, "dma_fence(%d) has been signalled already\n", ret);
+		dev_warn(kctx->kbdev->dev, "dma_fence(%d) has been signalled already\n", ret);
 		/* Treated as a success */
 		ret = 0;
 	}
@@ -2074,12 +1794,15 @@ static int kbasep_kcpu_fence_signal_process(struct kbase_kcpu_command_queue *kcp
 	if (atomic_dec_return(&kcpu_queue->fence_signal_pending_cnt) > 0) {
 		fence_signal_timeout_start(kcpu_queue);
 #ifdef CONFIG_MALI_FENCE_DEBUG
-		//pr_info("kbase re-arm KCPU fence signal timeout timer for next signal command");
+		dev_dbg(kctx->kbdev->dev,
+			"kbase re-arm KCPU fence signal timeout timer for next signal command");
 #endif
 	} else {
 #ifdef CONFIG_MALI_FENCE_DEBUG
 		int del = del_timer_sync(&kcpu_queue->fence_signal_timeout);
 
+		dev_dbg(kctx->kbdev->dev, "kbase KCPU delete fence signal timeout timer ret: %d",
+			del);
 		CSTD_UNUSED(del);
 #else
 		del_timer_sync(&kcpu_queue->fence_signal_timeout);
@@ -2209,11 +1932,6 @@ int kbase_kcpu_fence_signal_process(struct kbase_kcpu_command_queue *kcpu_queue,
 {
 	if (!kcpu_queue || !fence_info)
 		return -EINVAL;
-	dev_dbg_ratelimited(kcpu_queue->kctx->kbdev->dev,
-			"[FENCE_DEBUG] 队列 %u (ctx %d_%d) FENCE_SIGNAL: fence=%px, 状态=%s",
-			kcpu_queue->id, kcpu_queue->kctx->tgid, kcpu_queue->kctx->id,
-			fence_info->fence,
-			fence_info->fence ? (dma_fence_is_signaled(fence_info->fence) ? "已触发" : "未触发") : "NULL");
 
 	return kbasep_kcpu_fence_signal_process(kcpu_queue, fence_info);
 }
@@ -2286,7 +2004,7 @@ static void kcpu_fence_timeout_dump(struct kbase_kcpu_command_queue *queue,
 	kbasep_print(kbpr, "KCPU Fence signal timeout detected for ctx:%d_%d\n", kctx->tgid,
 		     kctx->id);
 	kbasep_print(kbpr, "------------------------------------------------\n");
-	kbasep_print(kbpr, "Kcpu queue:%u still waiting for fence[%px] context#seqno:%s\n",
+	kbasep_print(kbpr, "Kcpu queue:%u still waiting for fence[%pK] context#seqno:%s\n",
 		     queue->id, fence, info.name);
 	kbasep_print(kbpr, "Fence metadata timeline name: %s\n",
 		     kcpu_fence->metadata->timeline_name);
@@ -2308,13 +2026,6 @@ static void kcpu_queue_timeout_worker(struct work_struct *data)
 	struct kbase_kcpu_command_queue *queue =
 		container_of(data, struct kbase_kcpu_command_queue, timeout_work);
 	struct kbasep_printer *kbpr = NULL;
-	dev_warn(queue->kctx->kbdev->dev,
-		"[QUEUE_TIMEOUT] 队列 %u (ctx %d_%d) 超时工作函数执行, "
-		"pending_fence_signals=%d, has_error=%d",
-		queue->id, queue->kctx->tgid, queue->kctx->id,
-		atomic_read(&queue->fence_signal_pending_cnt),
-		queue->has_error);
-
 
 	kbpr = kbasep_printer_buffer_init(queue->kctx->kbdev, KBASEP_PRINT_TYPE_DEV_WARN);
 	if (kbpr) {
@@ -2381,10 +2092,6 @@ static int delete_queue(struct kbase_context *kctx, u32 id)
 		mutex_unlock(&queue->lock);
 
 		cancel_work_sync(&queue->timeout_work);
-
-		del_timer_sync(&queue->fence_signal_timeout);
-		if (IS_ENABLED(CONFIG_MALI_FENCE_DEBUG))
-			cancel_work_sync(&queue->fence_dump_work);
 
 		/*
 		 * Drain a pending request to process this queue in
@@ -2459,12 +2166,6 @@ void kbase_csf_kcpu_queue_process(struct kbase_kcpu_command_queue *queue, bool d
 	size_t i;
 
 	lockdep_assert_held(&queue->lock);
-
-	// 添加队列处理开始调试信息
-	dev_dbg(kbdev->dev,
-		"[QUEUE_PROCESS] 队列 %u (ctx %d_%d) 开始处理: pending_cmds=%hu, drain=%d",
-		queue->id, queue->kctx->tgid, queue->kctx->id,
-		queue->num_pending_cmds, drain_queue);
 
 	for (i = 0; i != queue->num_pending_cmds; ++i) {
 		struct kbase_kcpu_command *cmd = &queue->commands[(u8)(queue->start_offset + i)];
@@ -3158,8 +2859,6 @@ int kbase_csf_kcpu_queue_new(struct kbase_context *kctx, struct kbase_ioctl_kcpu
 		atomic_inc(&kctx->kbdev->live_fence_metadata);
 		atomic_set(&queue->fence_signal_pending_cnt, 0);
 		kbase_timer_setup(&queue->fence_signal_timeout, fence_signal_timeout_cb);
-		if (IS_ENABLED(CONFIG_MALI_FENCE_DEBUG))
-			INIT_WORK(&queue->fence_dump_work, fence_dump_worker);
 	}
 
 	if (IS_ENABLED(CONFIG_MALI_FENCE_DEBUG))

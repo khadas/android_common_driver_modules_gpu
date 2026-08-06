@@ -1290,20 +1290,6 @@ static int create_queue_group(struct kbase_context *const kctx,
 	group->fragment_max = create->in.fragment_max;
 	group->compute_max = create->in.compute_max;
 	group->csi_handlers = create->in.csi_handlers;
-
-	const char *priority_names[] = {
-		"HIGH", 	// BASE_QUEUE_GROUP_PRIORITY_HIGH = 0
-		"MEDIUM",	// BASE_QUEUE_GROUP_PRIORITY_MEDIUM
-		"LOW",		// BASE_QUEUE_GROUP_PRIORITY_LOW
-		"REALTIME", // BASE_QUEUE_GROUP_PRIORITY_REALTIME
-	};
-	const char *priority_str = (create->in.priority < BASE_QUEUE_GROUP_PRIORITY_COUNT) ?
-							  priority_names[create->in.priority] : "INVALID";
-	dev_dbg(kctx->kbdev->dev,
-			"[PRIO_PROBE] ctx %d_%d comm=%s requested group priority %u (%s)\n",
-			kctx->tgid, kctx->id, current->comm, create->in.priority,
-			priority_str);
-
 	group->priority = kbase_csf_priority_queue_group_priority_to_relative(
 		kbase_csf_priority_check(kctx->kbdev, create->in.priority));
 	group->doorbell_nr = KBASEP_USER_DB_NR_INVALID;
