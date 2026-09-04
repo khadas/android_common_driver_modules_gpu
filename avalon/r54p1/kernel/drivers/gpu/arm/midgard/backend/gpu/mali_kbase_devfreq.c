@@ -363,6 +363,11 @@ static int kbase_devfreq_init_freq_table(struct kbase_device *kbdev, struct devf
 		opp = dev_pm_opp_find_freq_floor(kbdev->dev, &freq);
 		if (IS_ERR(opp))
 			break;
+		/* PDVFS verify: dump freq/voltage of the OPP table actually
+		 * registered by the OPP core (default or SS/TT/FF corner).
+		 */
+		dev_dbg(kbdev->dev, "OPP[%u]: freq=%lu kHz volt=%lu uV\n",
+			i, freq / 1000, dev_pm_opp_get_voltage(opp));
 #if KERNEL_VERSION(4, 11, 0) <= LINUX_VERSION_CODE
 		dev_pm_opp_put(opp);
 #endif /* KERNEL_VERSION(4, 11, 0) <= LINUX_VERSION_CODE */

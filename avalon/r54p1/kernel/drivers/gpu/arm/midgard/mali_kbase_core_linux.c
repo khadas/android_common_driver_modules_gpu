@@ -92,6 +92,7 @@
 #include <mali_kbase_sync.h>
 #endif /* CONFIG_SYNC_FILE */
 #include <linux/clk.h>
+#include <linux/arm-smccc.h>
 #include <linux/clk-provider.h>
 #include <linux/delay.h>
 #include <linux/log2.h>
@@ -3400,6 +3401,127 @@ void kbase_device_backend_term(struct kbase_device *kbdev)
 	kbase_arbiter_pm_early_term(kbdev);
 }
 
+/* GPU PDVFS: read chip binning (SS/TT/FF) from BL31 via SMC,
+ * then load the matching per-corner OPP table.
+ * BL31 return: 0=SS / 1=TT / 2=FF, others = keep default.
+ */
+#define MALI_GET_GPU_DVFS_TABLE_INDEX  0x8200007cu
+
+enum kbase_gpu_binning {
+	GPU_BIN_SS = 0,
+	GPU_BIN_TT = 1,
+	GPU_BIN_FF = 2,
+	GPU_BIN_UNKNOWN = 0xff,
+};
+
+static unsigned int kbase_get_gpu_efuse_chip_type(u64 function_id, u64 cluster_id)
+{
+	struct arm_smccc_res res;
+
+	/* x1 = subid (0: get gpu dvfs table index), x2 = cluster_id */
+	arm_smccc_smc((unsigned long)function_id,
+		      0, (unsigned long)cluster_id,
+		      0, 0, 0, 0, 0, &res);
+	return res.a0;
+}
+
+static enum kbase_gpu_binning kbase_get_gpu_binning(struct kbase_device *kbdev)
+{
+	unsigned int raw;
+
+	raw = kbase_get_gpu_efuse_chip_type(MALI_GET_GPU_DVFS_TABLE_INDEX, 0);
+
+	dev_dbg(kbdev->dev, "pdvfs: SMC returned a0=0x%x (%u)\n", raw, raw);
+
+	if (raw == 0xFFFFFFFF) {
+		dev_warn(kbdev->dev, "pdvfs: a0=SMC_UNK, keep default opp table\n");
+		return GPU_BIN_UNKNOWN;
+	}
+
+	switch (raw) {
+	case GPU_BIN_SS:
+		dev_info(kbdev->dev, "pdvfs: chip binning = SS\n");
+		return GPU_BIN_SS;
+	case GPU_BIN_TT:
+		dev_info(kbdev->dev, "pdvfs: chip binning = TT\n");
+		return GPU_BIN_TT;
+	case GPU_BIN_FF:
+		dev_info(kbdev->dev, "pdvfs: chip binning = FF\n");
+		return GPU_BIN_FF;
+	default:
+		dev_warn(kbdev->dev,
+			"pdvfs: binning raw=%u not in 0..2, treat as unknown\n",
+			raw);
+		return GPU_BIN_UNKNOWN;
+	}
+}
+
+/* GPU PDVFS: read chip binning (SS/TT/FF) from BL31 via SMC.
+ * Return: DT phandle index (1=SS, 2=TT, 3=FF), or -1 to keep default table.
+ */
+static int kbase_devfreq_pdvfs_table_index(struct kbase_device *kbdev)
+{
+	struct device_node *np = kbdev->dev->of_node;
+	enum kbase_gpu_binning bin;
+
+	if (!of_property_read_bool(np, "pdvfs-enable")) {
+		dev_dbg(kbdev->dev, "pdvfs: not enabled in DT, keep default opp table\n");
+		return -1;
+	}
+	dev_dbg(kbdev->dev, "pdvfs: enabled in DT\n");
+
+	bin = kbase_get_gpu_binning(kbdev);
+
+	if (bin == GPU_BIN_UNKNOWN) {
+		dev_warn(kbdev->dev, "pdvfs: binning unknown, keep default opp table\n");
+		return -1;
+	}
+
+	dev_info(kbdev->dev, "pdvfs: binning=%d -> opp table index=%d\n", bin, bin + 1);
+	return bin + 1;
+}
+
+/* Register per-corner OPP table as dynamic OPPs.
+ * Called after dev_pm_opp_set_regulators() so voltages are stored.
+ */
+static int kbase_devfreq_of_add_corner_opps(struct kbase_device *kbdev, int table_index)
+{
+	struct device_node *table_np, *opp_np;
+	int count = 0, ret = 0;
+
+	table_np = of_parse_phandle(kbdev->dev->of_node, "operating-points-v2", table_index);
+	if (!table_np) {
+		dev_err(kbdev->dev, "pdvfs: no opp table at index %d\n", table_index);
+		return -ENODEV;
+	}
+
+	for_each_child_of_node(table_np, opp_np) {
+		u64 freq;
+		u32 volt;
+
+		if (of_property_read_u64(opp_np, "opp-hz", &freq) ||
+		    of_property_read_u32(opp_np, "opp-microvolt", &volt))
+			continue;
+
+		ret = dev_pm_opp_add(kbdev->dev, (unsigned long)freq, volt);
+		if (ret) {
+			dev_err(kbdev->dev, "pdvfs: failed to add opp %llu Hz %u uV (%d)\n",
+				freq, volt, ret);
+			of_node_put(opp_np);
+			break;
+		}
+		count++;
+	}
+
+	of_node_put(table_np);
+
+	if (ret)
+		return ret;
+
+	dev_info(kbdev->dev, "pdvfs: %d OPPs registered from table index %d\n", count, table_index);
+	return 0;
+}
+
 int power_control_init(struct kbase_device *kbdev)
 {
 #ifndef CONFIG_OF
@@ -3510,6 +3632,9 @@ int power_control_init(struct kbase_device *kbdev)
 	 * from completing its initialization.
 	 */
 #if defined(CONFIG_PM_OPP)
+	/* PDVFS: select per-corner OPP table by binning */
+	int table_index = kbase_devfreq_pdvfs_table_index(kbdev);
+
 #if defined(CONFIG_REGULATOR)
 #if (KERNEL_VERSION(6, 0, 0) <= LINUX_VERSION_CODE)
 	if (kbdev->nr_regulators > 0) {
@@ -3530,9 +3655,18 @@ int power_control_init(struct kbase_device *kbdev)
 			goto regulators_probe_defer;
 		}
 	}
-#endif /* (KERNEL_VERSION(6, 0, 0) <= LINUX_VERSION_CODE) */
+#endif
 #endif /* CONFIG_REGULATOR */
-	err = dev_pm_opp_of_add_table(kbdev->dev);
+	if (table_index >= 0) {
+		err = kbase_devfreq_of_add_corner_opps(kbdev, table_index);
+		if (err) {
+			dev_pm_opp_remove_all_dynamic(kbdev->dev);
+			/* fall back to default table */
+			err = dev_pm_opp_of_add_table(kbdev->dev);
+		}
+	} else
+		err = dev_pm_opp_of_add_table(kbdev->dev);
+	dev_dbg(kbdev->dev, "pdvfs: load opp table (index=%d) returned %d\n", table_index, err);
 	CSTD_UNUSED(err);
 #endif /* CONFIG_PM_OPP */
 	return 0;
@@ -3565,6 +3699,8 @@ void power_control_term(struct kbase_device *kbdev)
 	unsigned int i;
 
 #if defined(CONFIG_PM_OPP)
+	if (of_property_read_bool(kbdev->dev->of_node, "pdvfs-enable"))
+		dev_pm_opp_remove_all_dynamic(kbdev->dev);
 	dev_pm_opp_of_remove_table(kbdev->dev);
 #if defined(CONFIG_REGULATOR)
 #if (KERNEL_VERSION(6, 0, 0) <= LINUX_VERSION_CODE)
