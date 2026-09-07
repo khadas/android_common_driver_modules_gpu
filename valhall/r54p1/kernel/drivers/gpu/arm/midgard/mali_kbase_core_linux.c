@@ -2861,6 +2861,7 @@ static ssize_t gpuinfo_show(struct device *dev, struct device_attribute *attr, c
 	}
 
 	char cve_commits[] = "r54p1 ddk fixed cve ID:commit ID\n"
+						"CVE-2026-5729:2c2876ae\n"
 						"CVE-2025-8045:479f608c\n"
 						"CVE-2025-6349:1859fbd0\n";
 
