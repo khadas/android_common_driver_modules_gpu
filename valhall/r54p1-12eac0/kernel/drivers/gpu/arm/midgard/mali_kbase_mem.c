@@ -1202,6 +1202,8 @@ int kbase_update_region_flags(struct kbase_context *kctx, struct kbase_va_region
 	return 0;
 }
 
+KBASE_ALLOW_ERROR_INJECTION_TEST_API(kbase_update_region_flags, ERRNO);
+
 static int mem_account_inc(struct kbase_context *kctx, int nr_pages_inc)
 {
 	int new_page_count = atomic_add_return(nr_pages_inc, &kctx->used_pages);
@@ -1931,7 +1933,8 @@ void kbase_mem_kref_free(struct kref *kref)
 		struct kbase_device *kbdev = alloc->imported.umm.kctx->kbdev;
 		struct kbase_mem_dmabuf_list *entry, *tmp;
 		if (!dmabuf_uvm_realloc(alloc->imported.umm.dma_buf) &&
-		    !IS_ENABLED(CONFIG_MALI_DMA_BUF_MAP_ON_DEMAND)) {
+		    !IS_ENABLED(CONFIG_MALI_DMA_BUF_MAP_ON_DEMAND) &&
+		    alloc->imported.umm.sgt) {
 			WARN_ONCE(alloc->imported.umm.current_mapping_usage_count != 1,
 				  "WARNING: expected exactly 1 mapping, got %d",
 				  alloc->imported.umm.current_mapping_usage_count);
@@ -1955,8 +1958,11 @@ void kbase_mem_kref_free(struct kref *kref)
 			}
 		}
 		mutex_unlock(&kbdev->kbase_dmabuf_lock);
-		dma_buf_detach(alloc->imported.umm.dma_buf, alloc->imported.umm.dma_attachment);
-		dma_buf_put(alloc->imported.umm.dma_buf);
+		if (alloc->imported.umm.dma_buf && alloc->imported.umm.dma_attachment) {
+			dma_buf_detach(alloc->imported.umm.dma_buf,
+				       alloc->imported.umm.dma_attachment);
+			dma_buf_put(alloc->imported.umm.dma_buf);
+		}
 		break;
 	}
 	case KBASE_MEM_TYPE_IMPORTED_USER_BUF:

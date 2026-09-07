@@ -3463,9 +3463,12 @@ static ssize_t gpuinfo_show(struct device *dev, struct device_attribute *attr, c
 
 #endif /* MALI_USE_CSF */
 
-	return scnprintf(buf, PAGE_SIZE, "%s %d cores r%dp%d 0x%08X\n", product_name,
+	char cve_commits[] = "r54p1-12eac0 ddk fixed cve ID:commit ID\n"
+						"CVE-2026-7476:983fa210\n";
+
+	return scnprintf(buf, PAGE_SIZE, "%s %d cores r%dp%d 0x%08X \n%s\n", product_name,
 			 kbdev->gpu_props.num_cores, gpu_props->gpu_id.version_major,
-			 gpu_props->gpu_id.version_minor, product_id);
+			 gpu_props->gpu_id.version_minor, product_id, cve_commits);
 }
 static DEVICE_ATTR_RO(gpuinfo);
 
