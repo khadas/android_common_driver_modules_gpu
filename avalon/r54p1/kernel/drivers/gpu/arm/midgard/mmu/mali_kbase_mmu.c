@@ -410,9 +410,10 @@ static void mmu_invalidate(struct kbase_device *kbdev, struct kbase_context *kct
  *                                table teardown.
  * @kbdev:      The Kbase device.
  * @kctx:       The Kbase context.
- * @vpfn:       The virtual page frame number at which teardown is done.
+ * @vpfn:       The virtual page frame number at which teardown is done. in
+ *              GPU_PAGE_SIZE (4K) units as used inside kbase_mmu_teardown_pgd_pages().
  * @num_pages:  The number of entries that were invalidated in top most level PGD, that
- *              was affected by the teardown operation.
+ *              was affected by the teardown operation. in GPU_PAGE_SIZE units.
  * @level:      The top most PGD level that was touched on teardown.
  * @as_nr:      GPU address space number for which invalidate is required.
  *
@@ -433,8 +434,8 @@ static inline void mmu_invalidate_on_teardown(struct kbase_device *kbdev,
 	}
 
 	op_param = (struct kbase_mmu_hw_op_param){
-		.vpfn = invalidate_range_start_vpfn,
-		.nr = invalidate_range_num_pages,
+		.vpfn = invalidate_range_start_vpfn / GPU_PAGES_PER_CPU_PAGE,
+		.nr = DIV_ROUND_UP(invalidate_range_num_pages, GPU_PAGES_PER_CPU_PAGE),
 		.mmu_sync_info = CALLER_MMU_ASYNC,
 		.kctx_id = kctx ? kctx->id : 0xFFFFFFFF,
 		.flush_skip_levels = (1ULL << level) - 1,
