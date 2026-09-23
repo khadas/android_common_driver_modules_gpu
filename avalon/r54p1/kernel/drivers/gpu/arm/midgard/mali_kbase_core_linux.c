@@ -2862,9 +2862,13 @@ static ssize_t gpuinfo_show(struct device *dev, struct device_attribute *attr, c
 			product_id, nr_cores);
 	}
 
-	return scnprintf(buf, PAGE_SIZE, "%s %d cores r%dp%d 0x%08X\n", product_name,
+	char cve_commits[] = "r44p1 ddk fixed cve ID:commit ID\n"
+						"CVE-2026-5729:7a3fe33b\n"
+						"CVE-2026-7476:2118fd5d";
+
+	return scnprintf(buf, PAGE_SIZE, "%s %d cores r%dp%d 0x%08X \n%s\n", product_name,
 			 kbdev->gpu_props.num_cores, gpu_props->gpu_id.version_major,
-			 gpu_props->gpu_id.version_minor, product_id);
+			 gpu_props->gpu_id.version_minor, product_id, cve_commits);
 }
 static DEVICE_ATTR_RO(gpuinfo);
 
