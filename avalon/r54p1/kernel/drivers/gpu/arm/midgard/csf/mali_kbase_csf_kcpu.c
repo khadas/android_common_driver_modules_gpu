@@ -40,6 +40,7 @@ static DEFINE_SPINLOCK(kbase_csf_fence_lock);
 #endif
 
 #define FENCE_WAIT_TIMEOUT_MS 3000
+#define FENCE_DUMP_PERIOD_MS 1000
 
 static int kbase_kcpu_map_import_prepare(struct kbase_kcpu_command_queue *kcpu_queue,
 					 struct base_kcpu_command_import_info *import_info,
@@ -1612,8 +1613,18 @@ static void fence_signal_timeout_start(struct kbase_kcpu_command_queue *kcpu_que
 	struct kbase_device *kbdev = kcpu_queue->kctx->kbdev;
 	unsigned int wait_ms = kbdev->kcpu_fence_signal_timeout_ms;
 
-	if (atomic_read(&kbdev->fence_signal_timeout_enabled))
-		mod_timer(&kcpu_queue->fence_signal_timeout, jiffies + msecs_to_jiffies(wait_ms));
+	if (atomic_read(&kbdev->fence_signal_timeout_enabled)) {
+		/* Record when the real fence-signal timeout elapses, then arm the
+		 * timer for the first tick. The callback re-arms itself every
+		 * FENCE_DUMP_PERIOD_MS until the deadline is reached, giving the
+		 * timeout path a periodic tick instead of a single shot.
+		 */
+		WRITE_ONCE(kcpu_queue->fence_signal_dump_deadline,
+			   jiffies + msecs_to_jiffies(wait_ms));
+		mod_timer(&kcpu_queue->fence_signal_timeout,
+			  jiffies + msecs_to_jiffies(min_t(unsigned int, wait_ms,
+							   FENCE_DUMP_PERIOD_MS)));
+	}
 }
 
 static void
@@ -1758,12 +1769,36 @@ static void fence_signal_timeout_cb(struct timer_list *timer)
 	struct kbase_kcpu_command_queue *kcpu_queue =
 		container_of(timer, struct kbase_kcpu_command_queue, fence_signal_timeout);
 	struct kbase_context *const kctx = kcpu_queue->kctx;
-#ifdef CONFIG_MALI_FENCE_DEBUG
-	dev_warn(kctx->kbdev->dev, "kbase KCPU fence signal timeout callback triggered");
-#endif
 
-	if (atomic_read(&kctx->kbdev->fence_signal_timeout_enabled))
-		queue_work(kctx->csf.kcpu_queues.kcpu_wq, &kcpu_queue->timeout_work);
+	if (!atomic_read(&kctx->kbdev->fence_signal_timeout_enabled))
+		return;
+
+	/* Until the real timeout deadline is reached, just re-arm the timer
+	 * every FENCE_DUMP_PERIOD_MS. The periodic tick exists so that a queue
+	 * whose owner process has already exited can be detected and handed to
+	 * the timeout worker early: no userspace producer can ever arrive to
+	 * unblock a head-of-queue CQS_WAIT in that case, so waiting for the
+	 * full timeout only prolongs the cross-queue deadlock chain observed
+	 * in burn-in logs (every downstream queue waiting on this queue's
+	 * fences inherits the same wait). The timeout worker drains such a
+	 * queue, so the blocked fences are signaled within one tick (~1s)
+	 * instead of the whole timeout window.
+	 */
+	if (time_before(jiffies, READ_ONCE(kcpu_queue->fence_signal_dump_deadline))) {
+		if (kctx->process_mm && !atomic_read(&kctx->process_mm->mm_users)) {
+			dev_warn(kctx->kbdev->dev,
+				 "ctx:%d_%d kcpu queue:%u owner process exited while fence-signal blocked, skipping remaining timeout wait\n",
+				 kctx->tgid, kctx->id, kcpu_queue->id);
+			queue_work(kctx->csf.kcpu_queues.kcpu_wq, &kcpu_queue->timeout_work);
+			return;
+		}
+
+		mod_timer(&kcpu_queue->fence_signal_timeout,
+			  jiffies + msecs_to_jiffies(FENCE_DUMP_PERIOD_MS));
+		return;
+	}
+
+	queue_work(kctx->csf.kcpu_queues.kcpu_wq, &kcpu_queue->timeout_work);
 }
 
 static int kbasep_kcpu_fence_signal_process(struct kbase_kcpu_command_queue *kcpu_queue,
@@ -2016,7 +2051,20 @@ static void kcpu_fence_timeout_dump(struct kbase_kcpu_command_queue *queue,
 	kbasep_csf_csg_dump_print(kctx, kbpr);
 	kbasep_csf_sync_gpu_dump_print(kctx, kbpr);
 	kbasep_csf_sync_kcpu_dump_print(kctx, kbpr);
-	kbasep_csf_cpu_queue_dump_print(kctx, kbpr);
+	/* The CPU queue dump relies on the context's userspace to respond to the
+	 * dump request. When the owner process has already exited there is no
+	 * userspace left to answer, so the wait inside the dump always runs to
+	 * its full timeout (a constant ~3s stall plus a WARN splat on the
+	 * timed-out wait_for_completion_timeout) before giving up, needlessly
+	 * delaying the drain that unblocks the waiters. Skip it.
+	 */
+	if (kctx->process_mm && !atomic_read(&kctx->process_mm->mm_users)) {
+		kbasep_print(kbpr,
+			     "CPU queue dump skipped: ctx:%d_%d owner process exited\n",
+			     kctx->tgid, kctx->id);
+	} else {
+		kbasep_csf_cpu_queue_dump_print(kctx, kbpr);
+	}
 
 	kbasep_print(kbpr, "-----------------------------------------------\n");
 }
@@ -2032,6 +2080,64 @@ static void kcpu_queue_timeout_worker(struct work_struct *data)
 		kcpu_fence_timeout_dump(queue, kbpr);
 		kbasep_printer_buffer_flush(kbpr);
 		kbasep_printer_term(kbpr);
+	}
+
+	/* If the owning process has already exited, no userspace producer can
+	 * ever arrive to unblock a head-of-queue CQS_WAIT (its producer CSG went
+	 * away with the process). Force-signaling the FENCE_SIGNAL commands
+	 * alone leaves the queue permanently stalled, and the normal teardown
+	 * drain may never run because the exiting process can be stuck in
+	 * another driver's file release waiting on the very fences this queue
+	 * failed to signal, so the mali file close never runs. Drain the queue
+	 * the same way the context teardown path does: mark the pending
+	 * fence-signal fences with -ETIMEDOUT (keeping the timeout path's error
+	 * semantics) and process the queue with drain set, which cancels the
+	 * fence waits, cleans up the CQS waits and signals the fences. That
+	 * lets the blocked cleanup chain complete, the fd close proceed and
+	 * the normal teardown reclaim the queue. A remaining stall after the
+	 * drain is reported with dev_warn instead of WARN_ON, since it is not
+	 * a kernel bug worth a panic.
+	 */
+	if (queue->kctx->process_mm && !atomic_read(&queue->kctx->process_mm->mm_users)) {
+		struct kbase_context *const kctx = queue->kctx;
+		int i;
+
+		mutex_lock(&queue->lock);
+		dev_warn(kctx->kbdev->dev,
+			 "ctx:%d_%d owner process exited with kcpu queue:%u fence-signal blocked, draining %u pending cmds",
+			 kctx->tgid, kctx->id, queue->id, queue->num_pending_cmds);
+
+		/* The drain signals the pending fence-signal commands through the
+		 * normal processing path, but the work behind these fences was
+		 * never completed. Keep the timeout path's error semantics (see
+		 * kcpu_force_signal_fence()) by marking the fences with -ETIMEDOUT
+		 * before the drain signals them, so waiters can tell them apart
+		 * from fences signaled normally. Fences already force-signaled
+		 * (or processed) have a NULL fence pointer and are skipped.
+		 */
+		for (i = 0; i != queue->num_pending_cmds; ++i) {
+			struct kbase_kcpu_command *cmd =
+				&queue->commands[(u8)(queue->start_offset + i)];
+			struct dma_fence *fence;
+
+			if (cmd->type != BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL ||
+			    !cmd->info.fence.fence)
+				continue;
+
+			fence = kbase_fence_get(&cmd->info.fence);
+			dma_fence_set_error_helper(fence, -ETIMEDOUT);
+			kbase_fence_put(fence);
+		}
+
+		kbase_csf_kcpu_queue_process(queue, true);
+		if (queue->num_pending_cmds)
+			dev_warn(kctx->kbdev->dev,
+				 "ctx:%d_%d kcpu queue:%u still has %u pending cmds after drain",
+				 kctx->tgid, kctx->id, queue->id, queue->num_pending_cmds);
+		atomic_set(&queue->fence_signal_pending_cnt, 0);
+		del_timer_sync(&queue->fence_signal_timeout);
+		mutex_unlock(&queue->lock);
+		return;
 	}
 
 	kcpu_queue_force_fence_signal(queue);
